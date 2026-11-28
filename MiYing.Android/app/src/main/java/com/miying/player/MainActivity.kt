@@ -44,6 +44,8 @@ import com.miying.player.msv.MediaKind
 import com.miying.player.msv.MsvDataSource
 import com.miying.player.msv.MsvMedia
 import com.miying.player.msv.MsvNaming
+import com.miying.player.msv.PlaylistRecord
+import com.miying.player.msv.PlaylistStore
 import com.miying.player.msv.RecentEntry
 import com.miying.player.msv.RecentStore
 import com.miying.player.ui.PhotoZoomView
@@ -94,8 +96,12 @@ class MainActivity : Activity() {
     private val playlist = ArrayList<QueueItem>()
     private var currentPlaylistIndex = -1
     private var preserveLandscapeOnSwitch = false
+    private var isSwitching = false
+    private var lastSwitchAt = 0L
+    private var switchGeneration = 0
 
     private val recentStore by lazy { RecentStore(this) }
+    private val playlistStore by lazy { PlaylistStore(this) }
     private val background = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var controlsVisible = false
@@ -124,6 +130,7 @@ class MainActivity : Activity() {
         bindViews()
         registerBackCallback()
         setupListeners()
+        loadPlaylist()
         refreshRecent()
         showHomeScreen()
         handleViewIntent(intent)
@@ -132,7 +139,6 @@ class MainActivity : Activity() {
     private fun handleViewIntent(intent: Intent?) {
         val uri = intent?.data ?: return
         if (intent.action == Intent.ACTION_VIEW) {
-            playlist.clear()
             currentPlaylistIndex = -1
             takePersistable(uri)
             showUnlockScreen(uri, MsvNaming.queryDisplayName(this, uri))
@@ -192,6 +198,7 @@ class MainActivity : Activity() {
         btnClearPlaylist.setOnClickListener {
             playlist.clear()
             currentPlaylistIndex = -1
+            playlistStore.clear()
             refreshPlaylist()
             Toast.makeText(this, "本次列表已清空", Toast.LENGTH_SHORT).show()
         }
@@ -374,6 +381,7 @@ class MainActivity : Activity() {
                 ),
             )
         }
+        persistPlaylist()
         refreshPlaylist()
         val snapshot = ArrayList(playlist)
         background.execute {
@@ -391,7 +399,10 @@ class MainActivity : Activity() {
                 }
             }
             if (changed) {
-                runOnUiThread { refreshPlaylist() }
+                runOnUiThread {
+                    persistPlaylist()
+                    refreshPlaylist()
+                }
             }
         }
     }
@@ -409,6 +420,7 @@ class MainActivity : Activity() {
     }
 
     private fun showHomeScreen() {
+        invalidatePendingSwitch()
         cancelHideControls()
         isVideoFullScreen = false
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -425,6 +437,7 @@ class MainActivity : Activity() {
     }
 
     private fun showUnlockScreen(uri: Uri, name: String, autoUnlock: Boolean = true) {
+        invalidatePendingSwitch()
         cancelHideControls()
         applyImmersiveMode(false)
         isVideoFullScreen = false
@@ -922,12 +935,16 @@ class MainActivity : Activity() {
     }
 
     private fun openPlaylistIndex(index: Int) {
+        if (isSwitching) {
+            return
+        }
         val item = playlist.getOrNull(index) ?: return
         if (!isRecentUriAccessible(item.uri)) {
             playlist.removeAt(index)
             if (currentPlaylistIndex >= playlist.size) {
                 currentPlaylistIndex = playlist.size - 1
             }
+            persistPlaylist()
             refreshPlaylist()
             updateQueueNav()
             Toast.makeText(this, "文件已不存在，已从本次列表移除", Toast.LENGTH_SHORT).show()
@@ -938,13 +955,24 @@ class MainActivity : Activity() {
         takePersistable(item.uri)
         val remembered = rememberedPassword?.let { String(it) }
         if (!remembered.isNullOrEmpty()) {
-            unlockDirect(item.uri, item.name, remembered)
+            val token = ++switchGeneration
+            isSwitching = true
+            updateQueueNav()
+            unlockDirect(item.uri, item.name, remembered, token)
         } else {
             showUnlockScreen(item.uri, item.name, autoUnlock = false)
         }
     }
 
     private fun switchPlaylistBy(delta: Int) {
+        if (isSwitching) {
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastSwitchAt < 300L) {
+            return
+        }
+        lastSwitchAt = now
         val target = currentPlaylistIndex + delta
         if (currentPlaylistIndex < 0 || target !in playlist.indices) {
             val message = if (delta < 0) "已经是第一个视频" else "已经是最后一个视频"
@@ -958,15 +986,15 @@ class MainActivity : Activity() {
         val multi = playlist.size > 1
         btnVideoPrev.visibility = if (multi) View.VISIBLE else View.GONE
         btnVideoNext.visibility = if (multi) View.VISIBLE else View.GONE
-        val hasPrev = currentPlaylistIndex > 0
-        val hasNext = currentPlaylistIndex >= 0 && currentPlaylistIndex < playlist.size - 1
+        val hasPrev = !isSwitching && currentPlaylistIndex > 0
+        val hasNext = !isSwitching && currentPlaylistIndex >= 0 && currentPlaylistIndex < playlist.size - 1
         btnVideoPrev.isEnabled = hasPrev
         btnVideoPrev.alpha = if (hasPrev) 1f else 0.3f
         btnVideoNext.isEnabled = hasNext
         btnVideoNext.alpha = if (hasNext) 1f else 0.3f
     }
 
-    private fun unlockDirect(uri: Uri, name: String, password: String) {
+    private fun unlockDirect(uri: Uri, name: String, password: String, token: Int) {
         background.execute {
             try {
                 val media = MsvMedia.open(applicationContext, uri, password)
@@ -975,9 +1003,21 @@ class MainActivity : Activity() {
                 } else {
                     null
                 }
-                runOnUiThread { onMediaUnlocked(media, bitmap) }
+                runOnUiThread {
+                    if (token != switchGeneration) {
+                        bitmap?.recycle()
+                        media.close()
+                        return@runOnUiThread
+                    }
+                    isSwitching = false
+                    onMediaUnlocked(media, bitmap)
+                }
             } catch (error: Throwable) {
                 runOnUiThread {
+                    if (token != switchGeneration) {
+                        return@runOnUiThread
+                    }
+                    isSwitching = false
                     Toast.makeText(
                         this,
                         error.message ?: "无法打开文件。",
@@ -986,6 +1026,61 @@ class MainActivity : Activity() {
                     showUnlockScreen(uri, name, autoUnlock = false)
                 }
             }
+        }
+    }
+
+    private fun invalidatePendingSwitch() {
+        switchGeneration++
+        isSwitching = false
+    }
+
+    private fun kindToString(kind: MediaKind): String = when (kind) {
+        MediaKind.Photo -> "photo"
+        MediaKind.Video -> "video"
+        MediaKind.Unknown -> "unknown"
+    }
+
+    private fun kindFromString(value: String): MediaKind = when (value) {
+        "photo" -> MediaKind.Photo
+        "video" -> MediaKind.Video
+        else -> MediaKind.Unknown
+    }
+
+    private fun persistPlaylist() {
+        playlistStore.save(
+            playlist.map {
+                PlaylistRecord(
+                    uri = it.uri.toString(),
+                    name = it.name,
+                    kind = kindToString(it.kind),
+                    encryptedName = it.encryptedName,
+                )
+            },
+        )
+    }
+
+    private fun loadPlaylist() {
+        val records = playlistStore.load()
+        if (records.isEmpty()) {
+            return
+        }
+        playlist.clear()
+        for (record in records) {
+            val uri = Uri.parse(record.uri)
+            if (isRecentUriAccessible(uri)) {
+                playlist.add(
+                    QueueItem(
+                        uri = uri,
+                        encryptedName = record.encryptedName,
+                        name = record.name.ifBlank { stripExtension(record.encryptedName) },
+                        kind = kindFromString(record.kind),
+                    ),
+                )
+            }
+        }
+        currentPlaylistIndex = -1
+        if (playlist.size != records.size) {
+            persistPlaylist()
         }
     }
 
@@ -1182,6 +1277,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        invalidatePendingSwitch()
         cancelHideControls()
         closeCurrentMedia()
         background.shutdown()
