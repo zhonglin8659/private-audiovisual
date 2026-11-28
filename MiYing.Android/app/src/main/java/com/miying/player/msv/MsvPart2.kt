@@ -191,6 +191,39 @@ class MsvMedia private constructor(
     }
 
     companion object {
+        fun peekHeader(context: Context, uri: Uri): MsvHeader {
+            val source = MsvFileSource()
+            try {
+                source.open(context, uri)
+                val fileLength = source.length
+                if (fileLength < MsvConstants.FIXED_HEADER_SIZE) {
+                    throw MsvFormatException("MSV 文件头不完整。")
+                }
+                val fixed = ByteArray(MsvConstants.FIXED_HEADER_SIZE)
+                var read = 0
+                while (read < fixed.size) {
+                    val n = source.readAt(read.toLong(), fixed, read, fixed.size - read)
+                    if (n <= 0) throw MsvFormatException("MSV 文件头不完整。")
+                    read += n
+                }
+                val buffer = java.nio.ByteBuffer.wrap(fixed).order(java.nio.ByteOrder.BIG_ENDIAN)
+                buffer.position(MsvConstants.FIXED_HEADER_SIZE - 2)
+                val nameLength = buffer.short.toInt() and 0xffff
+                if (nameLength > MsvConstants.NAME_MAX_BYTES) throw MsvFormatException("原始文件名过长。")
+                val headerData = ByteArray(MsvConstants.FIXED_HEADER_SIZE + nameLength)
+                fixed.copyInto(headerData)
+                read = MsvConstants.FIXED_HEADER_SIZE
+                while (read < headerData.size) {
+                    val n = source.readAt(read.toLong(), headerData, read, headerData.size - read)
+                    if (n <= 0) throw MsvFormatException("MSV 文件头不完整。")
+                    read += n
+                }
+                return MsvHeader.parse(headerData, fileLength)
+            } finally {
+                source.close()
+            }
+        }
+
         fun open(context: Context, uri: Uri, password: String): MsvMedia {
             val source = MsvFileSource()
             try {

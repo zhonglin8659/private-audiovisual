@@ -84,6 +84,16 @@ class MainActivity : Activity() {
     private lateinit var photoInfo: TextView
     private lateinit var photoTop: View
     private lateinit var photoControls: View
+    private lateinit var sectionPlaylist: View
+    private lateinit var gridPlaylist: LinearLayout
+    private lateinit var textPlaylistTitle: TextView
+    private lateinit var btnClearPlaylist: TextView
+    private lateinit var btnVideoPrev: TextView
+    private lateinit var btnVideoNext: TextView
+
+    private val playlist = ArrayList<QueueItem>()
+    private var currentPlaylistIndex = -1
+    private var preserveLandscapeOnSwitch = false
 
     private val recentStore by lazy { RecentStore(this) }
     private val background = Executors.newSingleThreadExecutor()
@@ -122,6 +132,8 @@ class MainActivity : Activity() {
     private fun handleViewIntent(intent: Intent?) {
         val uri = intent?.data ?: return
         if (intent.action == Intent.ACTION_VIEW) {
+            playlist.clear()
+            currentPlaylistIndex = -1
             takePersistable(uri)
             showUnlockScreen(uri, MsvNaming.queryDisplayName(this, uri))
         }
@@ -157,6 +169,12 @@ class MainActivity : Activity() {
         photoInfo = findViewById(R.id.text_photo_info)
         photoTop = findViewById(R.id.photo_top)
         photoControls = findViewById(R.id.photo_controls)
+        sectionPlaylist = findViewById(R.id.section_playlist)
+        gridPlaylist = findViewById(R.id.grid_playlist)
+        textPlaylistTitle = findViewById(R.id.text_playlist_title)
+        btnClearPlaylist = findViewById(R.id.btn_clear_playlist)
+        btnVideoPrev = findViewById(R.id.btn_video_prev)
+        btnVideoNext = findViewById(R.id.btn_video_next)
     }
 
     private fun setupListeners() {
@@ -171,6 +189,14 @@ class MainActivity : Activity() {
             refreshRecent()
             Toast.makeText(this, "最近打开记录已清空", Toast.LENGTH_SHORT).show()
         }
+        btnClearPlaylist.setOnClickListener {
+            playlist.clear()
+            currentPlaylistIndex = -1
+            refreshPlaylist()
+            Toast.makeText(this, "本次列表已清空", Toast.LENGTH_SHORT).show()
+        }
+        btnVideoPrev.setOnClickListener { switchPlaylistBy(-1) }
+        btnVideoNext.setOnClickListener { switchPlaylistBy(1) }
 
         val gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent): Boolean = true
@@ -279,22 +305,100 @@ class MainActivity : Activity() {
 
     private fun openEncryptedMedia(kind: MediaKind) {
         pendingUri = null
-        openPhotoAfterUnlock = kind == MediaKind.Photo
         pendingName = null
+        openPhotoAfterUnlock = kind == MediaKind.Photo
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
+            if (kind == MediaKind.Video) {
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
         }
         startActivityForResult(intent, REQUEST_OPEN_MEDIA)
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        val uri = data?.data ?: return
-        if (requestCode == REQUEST_OPEN_MEDIA && resultCode == RESULT_OK) {
-            takePersistable(uri)
-            showUnlockScreen(uri, MsvNaming.queryDisplayName(this, uri))
+        if (requestCode != REQUEST_OPEN_MEDIA || resultCode != RESULT_OK) {
+            return
         }
+        val uris = collectSelectedUris(data)
+        if (uris.isEmpty()) {
+            return
+        }
+        uris.forEach { takePersistable(it) }
+        buildPlaylist(uris)
+        if (uris.size == 1) {
+            currentPlaylistIndex = 0
+            val item = playlist.first()
+            showUnlockScreen(item.uri, item.name)
+        } else {
+            currentPlaylistIndex = -1
+            showHomeScreen()
+            refreshPlaylist()
+        }
+    }
+
+    private fun collectSelectedUris(data: Intent?): List<Uri> {
+        if (data == null) {
+            return emptyList()
+        }
+        val clip = data.clipData
+        if (clip != null) {
+            val result = ArrayList<Uri>(clip.itemCount)
+            for (index in 0 until clip.itemCount) {
+                clip.getItemAt(index)?.uri?.let { result.add(it) }
+            }
+            if (result.isNotEmpty()) {
+                return result
+            }
+        }
+        return listOfNotNull(data.data)
+    }
+
+    private fun buildPlaylist(uris: List<Uri>) {
+        playlist.clear()
+        val seen = HashSet<String>()
+        for (uri in uris) {
+            val key = uri.toString()
+            if (!seen.add(key)) {
+                continue
+            }
+            val encryptedName = MsvNaming.queryDisplayName(this, uri)
+            playlist.add(
+                QueueItem(
+                    uri = uri,
+                    encryptedName = encryptedName,
+                    name = stripExtension(encryptedName),
+                    kind = MsvNaming.detect(null, encryptedName),
+                ),
+            )
+        }
+        refreshPlaylist()
+        val snapshot = ArrayList(playlist)
+        background.execute {
+            var changed = false
+            for (item in snapshot) {
+                try {
+                    val header = MsvMedia.peekHeader(applicationContext, item.uri)
+                    val original = header.originalFileName
+                    if (original.isNotBlank()) {
+                        item.name = stripExtension(original)
+                        item.kind = MsvNaming.detect(original, item.encryptedName)
+                        changed = true
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+            if (changed) {
+                runOnUiThread { refreshPlaylist() }
+            }
+        }
+    }
+
+    private fun stripExtension(name: String): String {
+        val index = name.lastIndexOf('.')
+        return if (index > 0) name.substring(0, index) else name
     }
 
     private fun takePersistable(uri: Uri) {
@@ -317,12 +421,14 @@ class MainActivity : Activity() {
         screenVideo.visibility = View.GONE
         screenPhoto.visibility = View.GONE
         refreshRecent()
+        refreshPlaylist()
     }
 
-    private fun showUnlockScreen(uri: Uri, name: String) {
+    private fun showUnlockScreen(uri: Uri, name: String, autoUnlock: Boolean = true) {
         cancelHideControls()
         applyImmersiveMode(false)
         isVideoFullScreen = false
+        preserveLandscapeOnSwitch = false
         closeCurrentMedia()
         pendingUri = uri
         pendingName = name
@@ -335,8 +441,9 @@ class MainActivity : Activity() {
         progressUnlock.visibility = View.GONE
         inputPassword.setText("")
         checkRemember.isChecked = false
-        rememberedPassword?.let {
-            inputPassword.setText(String(it))
+        val remembered = rememberedPassword
+        if (autoUnlock && remembered != null) {
+            inputPassword.setText(String(remembered))
             checkRemember.isChecked = true
             unlockSelectedMedia()
         }
@@ -410,13 +517,23 @@ class MainActivity : Activity() {
         screenVideo.visibility = View.VISIBLE
         screenPhoto.visibility = View.GONE
         videoName.text = media.displayName
-        isVideoFullScreen = false
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        btnVideoFullscreen.text = "横屏"
+        val keepLandscape = preserveLandscapeOnSwitch
+        preserveLandscapeOnSwitch = false
         resetVideoZoom()
-        applyImmersiveMode(false)
+        if (keepLandscape) {
+            isVideoFullScreen = true
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            btnVideoFullscreen.text = "竖屏"
+            applyImmersiveMode(true)
+        } else {
+            isVideoFullScreen = false
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            btnVideoFullscreen.text = "横屏"
+            applyImmersiveMode(false)
+        }
         initializePlayer(media)
         showVideoControls()
+        updateQueueNav()
     }
 
     private fun initializePlayer(media: MsvMedia) {
@@ -804,6 +921,178 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun openPlaylistIndex(index: Int) {
+        val item = playlist.getOrNull(index) ?: return
+        if (!isRecentUriAccessible(item.uri)) {
+            playlist.removeAt(index)
+            if (currentPlaylistIndex >= playlist.size) {
+                currentPlaylistIndex = playlist.size - 1
+            }
+            refreshPlaylist()
+            updateQueueNav()
+            Toast.makeText(this, "文件已不存在，已从本次列表移除", Toast.LENGTH_SHORT).show()
+            return
+        }
+        preserveLandscapeOnSwitch = isVideoFullScreen && screenVideo.visibility == View.VISIBLE
+        currentPlaylistIndex = index
+        takePersistable(item.uri)
+        val remembered = rememberedPassword?.let { String(it) }
+        if (!remembered.isNullOrEmpty()) {
+            unlockDirect(item.uri, item.name, remembered)
+        } else {
+            showUnlockScreen(item.uri, item.name, autoUnlock = false)
+        }
+    }
+
+    private fun switchPlaylistBy(delta: Int) {
+        val target = currentPlaylistIndex + delta
+        if (currentPlaylistIndex < 0 || target !in playlist.indices) {
+            val message = if (delta < 0) "已经是第一个视频" else "已经是最后一个视频"
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+            return
+        }
+        openPlaylistIndex(target)
+    }
+
+    private fun updateQueueNav() {
+        val multi = playlist.size > 1
+        btnVideoPrev.visibility = if (multi) View.VISIBLE else View.GONE
+        btnVideoNext.visibility = if (multi) View.VISIBLE else View.GONE
+        val hasPrev = currentPlaylistIndex > 0
+        val hasNext = currentPlaylistIndex >= 0 && currentPlaylistIndex < playlist.size - 1
+        btnVideoPrev.isEnabled = hasPrev
+        btnVideoPrev.alpha = if (hasPrev) 1f else 0.3f
+        btnVideoNext.isEnabled = hasNext
+        btnVideoNext.alpha = if (hasNext) 1f else 0.3f
+    }
+
+    private fun unlockDirect(uri: Uri, name: String, password: String) {
+        background.execute {
+            try {
+                val media = MsvMedia.open(applicationContext, uri, password)
+                val bitmap = if (media.kind == MediaKind.Photo) {
+                    decodeBitmap(media.readAllPlainText())
+                } else {
+                    null
+                }
+                runOnUiThread { onMediaUnlocked(media, bitmap) }
+            } catch (error: Throwable) {
+                runOnUiThread {
+                    Toast.makeText(
+                        this,
+                        error.message ?: "无法打开文件。",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    showUnlockScreen(uri, name, autoUnlock = false)
+                }
+            }
+        }
+    }
+
+    @SuppressLint("SetTextI18n")
+    private fun refreshPlaylist() {
+        sectionPlaylist.visibility = if (playlist.isEmpty()) View.GONE else View.VISIBLE
+        textPlaylistTitle.text = "本次列表（" + playlist.size + "）"
+        gridPlaylist.removeAllViews()
+        if (playlist.isEmpty()) {
+            return
+        }
+
+        val columns = 2
+        var start = 0
+        while (start < playlist.size) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(10) }
+            }
+            for (column in 0 until columns) {
+                val index = start + column
+                val cell: View = if (index < playlist.size) {
+                    buildPlaylistCard(index)
+                } else {
+                    View(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            1f,
+                        )
+                    }
+                }
+                if (column == 0) {
+                    val params = cell.layoutParams as LinearLayout.LayoutParams
+                    params.marginEnd = dp(10)
+                }
+                row.addView(cell)
+            }
+            gridPlaylist.addView(row)
+            start += columns
+        }
+    }
+
+    @SuppressLint("SetTextI18n")
+    private fun buildPlaylistCard(index: Int): View {
+        val item = playlist[index]
+        val active = index == currentPlaylistIndex
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = getDrawable(
+                if (active) R.drawable.bg_playlist_card_active else R.drawable.card_surface,
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f,
+            )
+            setOnClickListener { openPlaylistIndex(index) }
+        }
+
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+        }
+        val icon = TextView(this).apply {
+            text = if (item.kind == MediaKind.Photo) "\uD83D\uDDBC" else "\uD83C\uDFAC"
+            textSize = 20f
+        }
+        val status = TextView(this).apply {
+            text = if (active) "正在播放" else "#" + (index + 1)
+            setTextColor(getColor(if (active) R.color.accent else R.color.text_sub))
+            textSize = 12f
+            gravity = android.view.Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f,
+            )
+        }
+        topRow.addView(icon)
+        topRow.addView(status)
+
+        val nameView = TextView(this).apply {
+            text = item.name
+            setTextColor(getColor(R.color.text))
+            textSize = 14f
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(8), 0, 0)
+        }
+        val typeView = TextView(this).apply {
+            text = if (item.kind == MediaKind.Photo) "加密照片" else "加密视频"
+            setTextColor(getColor(R.color.text_sub))
+            textSize = 12f
+            setPadding(0, dp(4), 0, 0)
+        }
+
+        card.addView(topRow)
+        card.addView(nameView)
+        card.addView(typeView)
+        return card
+    }
+
     private fun openRecent(entry: RecentEntry) {
         val uri = Uri.parse(entry.uri)
         if (!isRecentUriAccessible(uri)) {
@@ -813,6 +1102,7 @@ class MainActivity : Activity() {
             return
         }
 
+        currentPlaylistIndex = playlist.indexOfFirst { it.uri.toString() == entry.uri }
         takePersistable(uri)
         showUnlockScreen(uri, entry.name)
     }
@@ -898,6 +1188,13 @@ class MainActivity : Activity() {
         rememberedPassword?.fill(' ')
         rememberedPassword = null
     }
+
+    private class QueueItem(
+        val uri: Uri,
+        val encryptedName: String,
+        var name: String,
+        var kind: MediaKind,
+    )
 
     companion object {
         private const val REQUEST_OPEN_MEDIA = 1001
